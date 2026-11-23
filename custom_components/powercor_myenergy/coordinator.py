@@ -14,7 +14,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .const import (
     CONF_AUTOMATIC, CONF_IMAP, CONF_LAST_LOGIN, CONF_SESSION, DOMAIN,
-    LOGIN_COOLDOWN, UPDATE_INTERVAL, HISTORY_INTERVAL, FIRST_SYNC_DAYS, RECENT_SYNC_DAYS,
+    LOGIN_COOLDOWN, UPDATE_INTERVAL, RETRY_INTERVAL, HISTORY_INTERVAL, FIRST_SYNC_DAYS, RECENT_SYNC_DAYS,
     MAX_SYNC_DAYS,
     CONF_LAST_SYNC, CONF_RETRY_START,
 )
@@ -95,6 +95,7 @@ class MyEnergyCoordinator(DataUpdateCoordinator):
             if last_sync_text:
                 saved[CONF_LAST_SYNC] = last_sync_text
             self.hass.config_entries.async_update_entry(self.config_entry, data=saved)
+            self.update_interval = UPDATE_INTERVAL
             previous = self.data or {}
             return {"last_update": now, "meter_count": len(meters),
                     "last_successful_sync": last_sync_text,
@@ -103,6 +104,7 @@ class MyEnergyCoordinator(DataUpdateCoordinator):
                     if result else previous.get("sync_complete"),
                     "skipped_meters": (result or {}).get("skipped_meters", previous.get("skipped_meters")),
                     "incomplete_hours": (result or {}).get("incomplete_hours", previous.get("incomplete_hours")),
+                    "unpriced_hours": (result or {}).get("unpriced_hours", previous.get("unpriced_hours")),
                     "unresolved_history_start": saved.get(CONF_RETRY_START)}
         except (ConfigEntryAuthFailed, UpdateFailed):
             raise
@@ -113,20 +115,22 @@ class MyEnergyCoordinator(DataUpdateCoordinator):
                 raise ConfigEntryAuthFailed("Update the OTP mailbox credentials") from err
             raise UpdateFailed("Automatic email verification could not complete; it will be retried") from err
         except TransportError as err:
+            self.update_interval = RETRY_INTERVAL
             raise UpdateFailed("myEnergy or the OTP mailbox is temporarily unavailable") from err
         except MyEnergyError as err:
+            self.update_interval = RETRY_INTERVAL
             raise UpdateFailed("Unexpected response from myEnergy") from err
         except HomeAssistantError as err:
             raise UpdateFailed("Historical myEnergy sync did not complete") from err
 
-    async def async_authenticated_call(self, operation, *args):
+    async def async_authenticated_call(self, operation, *args, **kwargs):
         """Run one protected client operation, logging in once if it expired."""
         async with self.auth_lock:
             try:
-                return await operation(*args)
+                return await operation(*args, **kwargs)
             except AuthenticationExpired:
                 await self._async_login()
-                result = await operation(*args)
+                result = await operation(*args, **kwargs)
                 self.hass.config_entries.async_update_entry(
                     self.config_entry,
                     data={**self.config_entry.data, CONF_SESSION: self.client.export_state()},

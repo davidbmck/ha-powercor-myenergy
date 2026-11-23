@@ -14,7 +14,9 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.powercor_myenergy import async_setup
 from custom_components.powercor_myenergy.config_flow import MyEnergyConfigFlow
-from custom_components.powercor_myenergy.const import CONF_LAST_LOGIN, MAX_SYNC_DAYS
+from custom_components.powercor_myenergy.const import (
+    CONF_LAST_LOGIN, MAX_SYNC_DAYS, RETRY_INTERVAL, UPDATE_INTERVAL,
+)
 from custom_components.powercor_myenergy.coordinator import MyEnergyCoordinator
 from custom_components.powercor_myenergy.diagnostics import async_get_config_entry_diagnostics
 from custom_components.powercor_myenergy.statistics import AEST, async_import_history
@@ -78,7 +80,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.client.restore_state.assert_called_once_with(self.entry.data["session"])
         self.assertEqual(set(data), {"last_update", "meter_count", "latest_source_timestamp",
                                      "last_successful_sync", "sync_complete", "skipped_meters", "incomplete_hours",
-                                     "unresolved_history_start"})
+                                     "unresolved_history_start", "unpriced_hours"})
         self.assertEqual(data["meter_count"], 1)
         self.assertIsNotNone(data["last_update"].tzinfo)
         self.client.login.assert_not_called()
@@ -237,7 +239,18 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.client.get_meters.side_effect = error
             with self.assertRaises(UpdateFailed):
                 await coordinator._async_update_data()
+            self.assertEqual(coordinator.update_interval, RETRY_INTERVAL)
         self.client.login.assert_not_called()
+
+    async def test_transport_failure_retries_soon_then_restores_normal_cadence(self):
+        coordinator = self.coordinator()
+        self.client.get_meters.side_effect = TransportError()
+        with self.assertRaises(UpdateFailed):
+            await coordinator._async_update_data()
+        self.assertEqual(coordinator.update_interval, RETRY_INTERVAL)
+        self.client.get_meters.side_effect = None
+        await coordinator._async_update_data()
+        self.assertEqual(coordinator.update_interval, UPDATE_INTERVAL)
 
     async def test_mailbox_defaults_use_service_sender_and_require_recipient(self):
         flow = MyEnergyConfigFlow()
@@ -321,6 +334,34 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["session"], self.client.export_state.return_value)
         self.session.close.assert_awaited_once()
 
+    async def test_reconfigure_validates_new_password_and_keeps_mailbox_password(self):
+        import hashlib
+        flow = MyEnergyConfigFlow()
+        flow.hass = self.hass
+        flow.context = {"source": "reconfigure"}
+        flow.async_set_unique_id = AsyncMock()
+        self.entry.unique_id = hashlib.sha256(LOGIN["username"].encode()).hexdigest()
+        flow._get_reconfigure_entry = Mock(return_value=self.entry)
+        flow.async_update_reload_and_abort = Mock(return_value={"type": "abort", "reason": "reconfigure_successful"})
+        new_login = {**LOGIN, "password": "synthetic-new-password"}
+        with (patch(f"{PREFIX}.config_flow.async_create_session", return_value=self.session),
+              patch(f"{PREFIX}.config_flow.MyEnergyClient", return_value=self.client)):
+            form = await flow.async_step_reconfigure()
+            self.assertEqual(form["step_id"], "reconfigure")
+            mailbox = await flow.async_step_reconfigure(new_login)
+            self.assertEqual(mailbox["step_id"], "mailbox")
+            await flow.async_step_mailbox({key: value for key, value in MAILBOX.items() if key != "password"})
+            await flow._login_task
+            await flow.async_step_authenticate()
+            result = await flow.async_step_finish()
+        self.assertEqual(result["reason"], "reconfigure_successful")
+        self.client.login.assert_awaited_once_with(
+            LOGIN["username"], "synthetic-new-password", imap_config=MAILBOX,
+        )
+        saved = flow.async_update_reload_and_abort.call_args.kwargs["data"]
+        self.assertEqual(saved["password"], "synthetic-new-password")
+        self.assertEqual(saved["imap"]["password"], MAILBOX["password"])
+
     async def test_diagnostics_are_an_allowlist(self):
         coordinator = self.coordinator()
         coordinator.async_set_updated_data({"last_update": datetime.now(timezone.utc), "meter_count": 1})
@@ -328,7 +369,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         result = await async_get_config_entry_diagnostics(self.hass, self.entry)
         self.assertEqual(set(result), {"automatic_login", "last_update_success", "last_update", "meter_count",
                                        "last_successful_sync", "sync_complete", "skipped_meters", "incomplete_hours",
-                                       "unresolved_history_start"})
+                                       "unresolved_history_start", "unpriced_hours"})
         for sensitive in (LOGIN["username"], LOGIN["password"], MAILBOX["password"]):
             self.assertNotIn(sensitive, str(result))
 
@@ -392,6 +433,53 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["skipped_meters"], 1)
         self.assertEqual(result["streams"], {})
         self.recorder.return_value.async_block_till_done.assert_not_awaited()
+
+    async def test_unavailable_context_does_not_mark_fully_priced_target_hours_missing(self):
+        self.hass.config.currency = "AUD"
+        before = {"effective_from": None, "timezone": "Australia/Melbourne", "bands": [],
+                  "import_price": "0.20", "export_price": None}
+        after = {**before, "effective_from": datetime(2026, 8, 1, tzinfo=AEST).isoformat(),
+                 "import_block": {"kwh": "2", "after_price": "0.20", "reset": "quarterly", "anchor": "2026-07-01"}}
+        self.entry.options = {"tariff": {"currency": "AUD", "plans": [before, after]}}
+        channel = Channel("meter-example", "a" * 64, ChannelKind.GRID_IMPORT)
+        async def source(meter, first, last):
+            if first == date(2026, 7, 1):
+                raise DataUnavailable()
+            start = datetime.combine(first, datetime.min.time(), AEST)
+            return [Reading(channel, start+i*timedelta(hours=1), start+(i+1)*timedelta(hours=1), Decimal(1))
+                    for i in range(((last-first).days+1)*24)]
+        self.client.get_readings = AsyncMock(side_effect=source)
+        with (patch(f"{PREFIX}.statistics.async_list_statistic_ids", new_callable=AsyncMock, return_value=[]),
+              patch(f"{PREFIX}.statistics.async_add_external_statistics")):
+            result = await async_import_history(self.hass, self.coordinator(), date(2026, 8, 10), date(2026, 8, 10))
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["skipped_meters"], 0)
+        self.assertEqual(result["unpriced_hours"], 0)
+        self.assertEqual(next(iter(result["streams"].values()))["hours"], 61*24)
+
+    async def test_cost_currency_or_existing_units_mismatch_prevents_all_writes(self):
+        self.hass.config.currency = "AUD"
+        self.entry.options = {"tariff": {"currency": "EUR", "plans": []}}
+        self.client.get_readings = AsyncMock(return_value=[])
+        with patch(f"{PREFIX}.statistics.async_add_external_statistics") as add:
+            with self.assertRaisesRegex(HomeAssistantError, "currency changed"):
+                await async_import_history(self.hass, self.coordinator(), date(2026, 7, 1), date(2026, 7, 1))
+            add.assert_not_called()
+        self.client.get_readings.assert_not_awaited()
+        self.entry.options["tariff"] = {"currency": "AUD", "plans": [{
+            "effective_from": None, "timezone": "Australia/Melbourne", "bands": [],
+            "import_price": "0.30", "export_price": None,
+        }]}
+        start = datetime(2026, 7, 1, tzinfo=timezone.utc)
+        channel = Channel("meter-001", "a" * 64, ChannelKind.GRID_IMPORT)
+        self.client.get_readings.return_value = [Reading(channel, start, start + timedelta(hours=1), Decimal(1))]
+        with (patch(f"{PREFIX}.statistics.async_list_statistic_ids", new_callable=AsyncMock,
+                    return_value=[{"statistic_id": f"powercor_myenergy:cost_{'a' * 64}_grid_import",
+                                   "source": "powercor_myenergy", "statistics_unit_of_measurement": "EUR"}]),
+              patch(f"{PREFIX}.statistics.async_add_external_statistics") as add):
+            with self.assertRaisesRegex(HomeAssistantError, "incompatible source or units"):
+                await async_import_history(self.hass, self.coordinator(), date(2026, 7, 1), date(2026, 7, 1))
+            add.assert_not_called()
 
     async def test_historical_import_reconciles_change_and_is_idempotent(self):
         start = datetime(2026, 7, 1, tzinfo=timezone.utc)
